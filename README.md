@@ -16,7 +16,7 @@ This repository contains a working sandbox/demo workflow. It does **not** make a
 - Provider onboarding status and audit history.
 - Persona KYC/identity verification launch and continuation links.
 - DocuSign agreement workflow after provider verification is approved.
-- Portfolio dashboard showing assigned funds, units, approved NAV per unit, market value, and valuation history.
+- Portfolio dashboard showing assigned funds, units, approved NAV per unit, market value, NAV trend charts, and approved valuation history.
 - Published company marketplace with policy, eligibility, risk, funding terms, and document references.
 - Interested and Not interested responses for every published company offering.
 - Company-manager decisions that connect the investor and company request records.
@@ -32,6 +32,7 @@ This repository contains a working sandbox/demo workflow. It does **not** make a
 - NAV valuation submission and review.
 - Approve or reject pending valuations, with a required note for rejections.
 - Assign or update an investor's fund position and unit balance.
+- Position assignments are limited to approved investors and audited with the actual prior and new unit balances.
 - Audit trails for application reviews, provider workflow events, NAV valuations, and position changes.
 
 ### Reliability and security controls
@@ -232,6 +233,7 @@ The migration runner applies, in order:
 3. Provider onboarding workflow, webhook, and audit tables.
 4. Fund positions, NAV valuation, and NAV audit tables.
 5. Marketplace company-decision lifecycle and indexes.
+6. Investor identity references and provider workflow/callback integrity constraints.
 
 The same SQL can be run from `server/sql/pgadmin_setup.sql` in pgAdmin when a GUI setup is preferred. The database user must be able to create/use the required tables, indexes, functions, and schema objects.
 
@@ -269,11 +271,12 @@ Set `VITE_API_URL` in `client/.env` when the API is not running at `http://local
 
 ### Main tables
 
+- There is no local account or role table: Clerk is authoritative for account identity and authorization roles. Investor profile records reference the Clerk ID.
 - `investor_applications`: investor profile, application status, and review information.
 - `investor_application_reviews`: immutable application review history.
-- `investor_provider_workflows`: Persona and DocuSign identifiers, statuses, environments, timestamps, and next actions.
+- `investor_provider_workflows`: Persona and DocuSign identifiers, statuses, environments, timestamps, and next actions; each workflow must match both the application ID and its Clerk user ID.
 - `provider_webhook_events`: provider event IDs used for webhook deduplication.
-- `investor_workflow_audit`: provider and administrator workflow audit events.
+- `investor_workflow_audit`: provider and administrator workflow audit events; callback audit rows reference the corresponding stored provider event.
 - `fund_positions`: fund/unit balances assigned to Clerk users.
 - `fund_position_audit`: position change history.
 - `fund_nav_valuations`: submitted, approved, or rejected NAV valuations.
@@ -282,6 +285,8 @@ Set `VITE_API_URL` in `client/.env` when the API is not running at `http://local
 - `offerings`: company funding terms, policies, publication status, and review notes.
 - `expressions_of_interest`: investor responses, intended amounts, company decisions, and immutable investor profile snapshots.
 - `marketplace_audit_events`: company, offering, and investor-request lifecycle audit history.
+
+Fund positions and investor interests must reference an existing investor application. Investor application email is a verified contact/profile value; it is not the local account key or a unique constraint. Authorization roles remain in Clerk private metadata, while company-specific memberships use their own constrained role values.
 
 ### Seed fictional records
 
@@ -367,9 +372,11 @@ Webhook routes do not use Clerk authentication. They require valid provider sign
 - Rejected applications require a non-empty admin note when reviewed.
 - A KYC workflow can start only after the investor application is approved.
 - An agreement can be sent only after KYC is approved and the investor has a verified primary email.
-- NAV per unit and position units must be positive finite numbers.
+- NAV per unit and position units must be positive decimal values.
+- NAV and unit values support up to 14 integer and 10 decimal places and are sent as decimal strings to preserve precision.
 - NAV valuation dates must be valid and not in the future.
 - Rejected NAV valuations require a review note.
+- Investors can view only approved NAV history for their own approved fund positions; source methodology and reviewer audit details remain admin-only.
 - Provider webhook events must pass signature verification and valid state-transition checks.
 
 ## Testing and quality checks
@@ -417,6 +424,7 @@ The best fit for this application is a layered test strategy:
 6. **Static checks** on every change with TypeScript build, ESLint, and the server test suite.
 
 Provider calls should be mocked in automated tests. Real Persona, DocuSign, and Clerk sandbox smoke tests should run separately because they require external credentials and provider state.
+The PostgreSQL constraint integration test uses `TEST_DATABASE_URL`, applies migrations inside a temporary schema, and rolls back its changes. Point it only at a local or disposable non-production database.
 
 ## Provider integration and production notes
 

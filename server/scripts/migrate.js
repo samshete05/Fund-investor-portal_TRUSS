@@ -19,6 +19,7 @@ if (!pool) {
       ['008_marketplace_requirements.sql', 'Marketplace requirement fields and interest states are ready.'],
       ['009_marketplace_lifecycle.sql', 'Marketplace response lifecycle and company decision indexes are ready.'],
       ['010_investor_form_fields.sql', 'Investor form fields are ready.'],
+      ['011_workflow_data_integrity.sql', 'Provider workflow integrity constraints are ready.'],
     ]
     for (const [filename, message] of migrations) {
       const migrationUrl = new URL(`../migrations/${filename}`, import.meta.url)

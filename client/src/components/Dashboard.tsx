@@ -17,8 +17,9 @@ type ActivityItem = { title: string; detail: string; date: string }
 type DashboardData = {
   portfolioValue?: string
   activeFunds?: number
+  unpricedFunds?: number
   valuationAsOf?: string | null
-  valuations?: Array<{ id: number; fund_name: string; nav_per_unit: string; valuation_as_of: string; source: string; status: string; submitted_by: string; reviewed_by: string | null; review_note: string | null; reviewed_at: string | null; source_data: Record<string, unknown>; audit: Array<{ event: string; actor: string; at: string; details: Record<string, unknown> }> }>
+  valuations?: Array<{ id: number; fund_name: string; nav_per_unit: string; valuation_as_of: string; source: string }>
   totalInvestors?: number
   pendingInvestors?: number
   approvedInvestors?: number
@@ -139,7 +140,7 @@ function DashboardContent({ role, data, onRefresh }: { role: PortalRole; data: D
       { label: 'Interest requests', value: data.activeInterestRequests ?? 0, note: 'Investor-company requests', icon: FiUsers, tone: 'blue' },
     ]
     : [
-      { label: 'Portfolio value', value: data.portfolioValue ?? '$0.00', note: 'Based on approved NAVs', icon: FiDollarSign, tone: 'green' },
+      { label: 'Portfolio value', value: data.portfolioValue ?? (data.activeFunds ? 'Awaiting NAV' : '$0.00'), note: data.activeFunds ? `${data.activeFunds - (data.unpricedFunds ?? 0)} of ${data.activeFunds} funds have approved NAVs` : 'No fund positions assigned', icon: FiDollarSign, tone: 'green' },
       { label: 'NAV updated', value: data.valuationAsOf ? new Date(data.valuationAsOf).toLocaleDateString() : 'Pending', note: 'Latest approved valuation', icon: FiTrendingUp, tone: 'blue' },
       { label: 'Invested funds', value: data.activeFunds ?? 0, note: 'Assigned to your account', icon: FiBriefcase, tone: 'violet' },
     ]
@@ -184,10 +185,66 @@ function AcceptedFunding({ interests }: { interests: NonNullable<DashboardData['
   </section>
 }
 
-function NavAuditHistory({ valuations }: { valuations: NonNullable<DashboardData['valuations']> }) {
-  return <section className="activity-panel nav-audit-panel"><div className="panel-heading"><div><span className="dashboard-eyebrow">VALUATION RECORD</span><h2>NAV history and audit trail</h2></div><span className="record-count">{valuations.length} records</span></div>
-    {!valuations.length ? <div className="empty-state"><strong>No valuation history yet</strong><p>Approved fund NAV updates will appear here with their source and review record.</p></div> : <div className="activity-table-wrap"><table className="activity-table"><thead><tr><th>Fund / as of</th><th>NAV / source</th><th>Status / reviewer</th><th>Audit</th></tr></thead><tbody>{valuations.map((item) => <tr key={item.id}><td><span className="table-title">{item.fund_name}</span><span className="nav-subline">{new Date(item.valuation_as_of).toLocaleString()}</span></td><td>{Number(item.nav_per_unit).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 })}<span className="nav-subline">{item.source}</span></td><td><span className={`nav-status ${item.status}`}>{item.status}</span><span className="nav-subline">{item.reviewed_by ? `Reviewed by ${item.reviewed_by}` : `Submitted by ${item.submitted_by}`}</span>{item.review_note && <span className="nav-subline">{item.review_note}</span>}</td><td><details><summary>{item.audit.length} events</summary><ul>{item.audit.map((event, index) => <li key={`${item.id}-${index}`}>{event.event} · {new Date(event.at).toLocaleString()} · {event.actor}</li>)}</ul><pre>{JSON.stringify(item.source_data, null, 2)}</pre></details></td></tr>)}</tbody></table></div>}
+function NavTrendChart({ valuations }: { valuations: NonNullable<DashboardData['valuations']> }) {
+  const funds = Array.from(new Set(valuations.map((valuation) => valuation.fund_name)))
+  const [selectedFund, setSelectedFund] = useState(funds[0] ?? '')
+  const fundName = funds.includes(selectedFund) ? selectedFund : funds[0] ?? ''
+  const points = valuations
+    .filter((valuation) => valuation.fund_name === fundName)
+    .slice()
+    .sort((left, right) => Date.parse(left.valuation_as_of) - Date.parse(right.valuation_as_of))
+    .map((valuation) => ({ ...valuation, nav: Number(valuation.nav_per_unit) }))
+    .filter((valuation) => Number.isFinite(valuation.nav))
+
+  const width = 720
+  const height = 230
+  const left = 64
+  const right = 704
+  const top = 24
+  const bottom = 184
+  const values = points.map((point) => point.nav)
+  const min = values.length ? Math.min(...values) : 0
+  const max = values.length ? Math.max(...values) : 1
+  const padding = max === min ? Math.max(Math.abs(max) * 0.05, 0.01) : (max - min) * 0.1
+  const lower = min - padding
+  const upper = max + padding
+  const coordinates = points.map((point, index) => ({
+    ...point,
+    x: points.length === 1 ? (left + right) / 2 : left + (index / (points.length - 1)) * (right - left),
+    y: bottom - ((point.nav - lower) / (upper - lower)) * (bottom - top),
+  }))
+
+  return <section className="activity-panel nav-chart-panel">
+    <div className="panel-heading"><div><span className="dashboard-eyebrow">VALUATION TREND</span><h2>NAV per unit over time</h2></div>
+      {funds.length > 1 && <label className="nav-fund-select">Fund<select value={fundName} onChange={(event) => setSelectedFund(event.target.value)}>{funds.map((fund) => <option key={fund} value={fund}>{fund}</option>)}</select></label>}
+    </div>
+    {!points.length ? <div className="empty-state"><strong>No approved NAV history yet</strong><p>Approved valuations will appear here after fund operations reviews them.</p></div> : <>
+      <div className="nav-chart-wrap">
+        <svg className="nav-chart" viewBox={`0 0 ${width} ${height}`} role="img" aria-label={`${fundName} approved NAV per unit trend`}>
+          <line x1={left} y1={top} x2={right} y2={top} className="nav-chart-grid" />
+          <line x1={left} y1={bottom} x2={right} y2={bottom} className="nav-chart-grid" />
+          <text x={left - 8} y={top + 4} textAnchor="end" className="nav-chart-label">{upper.toLocaleString(undefined, { maximumFractionDigits: 4 })}</text>
+          <text x={left - 8} y={bottom + 4} textAnchor="end" className="nav-chart-label">{lower.toLocaleString(undefined, { maximumFractionDigits: 4 })}</text>
+          {coordinates.length > 1 && <polyline points={coordinates.map((point) => `${point.x},${point.y}`).join(' ')} className="nav-chart-line" />}
+          {coordinates.map((point) => <circle key={point.id} cx={point.x} cy={point.y} r="4" className="nav-chart-dot">
+            <title>{`${point.nav.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 })} · ${new Date(point.valuation_as_of).toLocaleDateString()}`}</title>
+          </circle>)}
+          <text x={left} y={height - 8} textAnchor="start" className="nav-chart-label">{new Date(points[0].valuation_as_of).toLocaleDateString()}</text>
+          <text x={right} y={height - 8} textAnchor="end" className="nav-chart-label">{new Date(points[points.length - 1].valuation_as_of).toLocaleDateString()}</text>
+        </svg>
+      </div>
+      {points.length < 2 && <p className="nav-chart-caption">A trend appears after at least two approved valuations are recorded.</p>}
+    </>}
   </section>
+}
+
+function NavAuditHistory({ valuations }: { valuations: NonNullable<DashboardData['valuations']> }) {
+  return <>
+    <NavTrendChart valuations={valuations} />
+    <section className="activity-panel nav-audit-panel"><div className="panel-heading"><div><span className="dashboard-eyebrow">VALUATION RECORD</span><h2>Approved NAV history</h2></div><span className="record-count">{valuations.length} records</span></div>
+      {!valuations.length ? <div className="empty-state"><strong>No approved valuation history yet</strong><p>Approved fund NAV updates will appear here.</p></div> : <div className="activity-table-wrap"><table className="activity-table"><thead><tr><th>Fund / as of</th><th>NAV per unit</th><th>Price source</th></tr></thead><tbody>{valuations.map((item) => <tr key={item.id}><td><span className="table-title">{item.fund_name}</span><span className="nav-subline">{new Date(item.valuation_as_of).toLocaleString()}</span></td><td>{Number(item.nav_per_unit).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 })}</td><td>{item.source}</td></tr>)}</tbody></table></div>}
+    </section>
+  </>
 }
 
 function MetricCard({ metric }: { metric: Metric }) {

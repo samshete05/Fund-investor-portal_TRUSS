@@ -99,8 +99,10 @@ export async function getPublicStats() {
 export async function getInvestorNav(clerkUserId) {
   const result = await database().query(
     `SELECT p.fund_name, p.units::text AS units, v.nav_per_unit::text AS nav_per_unit,
-       (p.units * v.nav_per_unit)::text AS market_value, v.valuation_as_of, v.source
+       (p.units * v.nav_per_unit)::text AS market_value, v.valuation_as_of, v.source,
+       COALESCE(SUM(p.units * v.nav_per_unit) OVER (), 0)::text AS portfolio_value
      FROM fund_positions p
+     JOIN investor_applications a ON a.clerk_user_id=p.clerk_user_id AND a.status='approved'
      LEFT JOIN LATERAL (
        SELECT nav_per_unit, valuation_as_of, source FROM fund_nav_valuations
        WHERE fund_name=p.fund_name AND status='approved'
@@ -109,14 +111,24 @@ export async function getInvestorNav(clerkUserId) {
      WHERE p.clerk_user_id=$1 ORDER BY p.fund_name`, [clerkUserId],
   )
   const history = await database().query(
-    `SELECT v.id, v.fund_name, v.nav_per_unit::text, v.valuation_as_of, v.source, v.status,
-       v.submitted_by, v.reviewed_by, v.review_note, v.reviewed_at, v.created_at,
-       v.source_data, COALESCE(jsonb_agg(jsonb_build_object('event', a.event_type, 'actor', a.actor_clerk_user_id, 'details', a.details, 'at', a.created_at) ORDER BY a.created_at) FILTER (WHERE a.id IS NOT NULL), '[]'::jsonb) AS audit
-     FROM fund_nav_valuations v LEFT JOIN fund_nav_audit a ON a.valuation_id=v.id
-     WHERE v.fund_name IN (SELECT fund_name FROM fund_positions WHERE clerk_user_id=$1)
-     GROUP BY v.id ORDER BY v.valuation_as_of DESC LIMIT 50`, [clerkUserId],
+    `WITH ranked_history AS (
+       SELECT v.id, v.fund_name, v.nav_per_unit::text AS nav_per_unit,
+         v.valuation_as_of, v.source,
+         ROW_NUMBER() OVER (PARTITION BY v.fund_name ORDER BY v.valuation_as_of DESC, v.id DESC) AS fund_rank
+       FROM fund_nav_valuations v
+       WHERE v.status='approved'
+         AND EXISTS (
+           SELECT 1 FROM fund_positions p
+           JOIN investor_applications a ON a.clerk_user_id=p.clerk_user_id AND a.status='approved'
+           WHERE p.clerk_user_id=$1 AND p.fund_name=v.fund_name
+         )
+     )
+     SELECT id, fund_name, nav_per_unit, valuation_as_of, source
+     FROM ranked_history WHERE fund_rank <= 50
+     ORDER BY valuation_as_of DESC, id DESC`, [clerkUserId],
   )
-  return { positions: result.rows, history: history.rows }
+  const positions = result.rows.map(({ portfolio_value, ...position }) => position)
+  return { positions, portfolioValue: result.rows[0]?.portfolio_value ?? '0', history: history.rows }
 }
 
 export async function submitFundNav({ fundName, navPerUnit, valuationAsOf, source, sourceData, actor }) {
@@ -148,6 +160,51 @@ export async function reviewFundNav(id, status, actor, note) {
     await client.query('COMMIT')
     return result.rows[0]
   } catch (error) { await client.query('ROLLBACK'); throw error } finally { client.release() }
+}
+
+export async function assignFundPosition({ clerkUserId, fundName, units, actor }) {
+  const client = await database().connect()
+  try {
+    await client.query('BEGIN')
+    const investor = await client.query(
+      `SELECT 1 FROM investor_applications
+       WHERE clerk_user_id=$1 AND status='approved' FOR SHARE`,
+      [clerkUserId],
+    )
+    if (!investor.rowCount) {
+      await client.query('ROLLBACK')
+      return false
+    }
+
+    await client.query(
+      'SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))',
+      [clerkUserId, fundName],
+    )
+    const previous = await client.query(
+      `SELECT id, units FROM fund_positions
+       WHERE clerk_user_id=$1 AND fund_name=$2 FOR UPDATE`,
+      [clerkUserId, fundName],
+    )
+    const saved = await client.query(
+      `INSERT INTO fund_positions (clerk_user_id,fund_name,units)
+       VALUES ($1,$2,$3)
+       ON CONFLICT (clerk_user_id,fund_name) DO UPDATE SET units=EXCLUDED.units
+       RETURNING id, units`,
+      [clerkUserId, fundName, units],
+    )
+    await client.query(
+      `INSERT INTO fund_position_audit (position_id,actor_clerk_user_id,previous_units,new_units)
+       VALUES ($1,$2,$3,$4)`,
+      [saved.rows[0].id, actor, previous.rows[0]?.units ?? null, saved.rows[0].units],
+    )
+    await client.query('COMMIT')
+    return true
+  } catch (error) {
+    await client.query('ROLLBACK')
+    throw error
+  } finally {
+    client.release()
+  }
 }
 
 export async function reviewInvestorApplication(id, status, note, reviewer) {

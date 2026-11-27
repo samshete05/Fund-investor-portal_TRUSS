@@ -3,7 +3,7 @@ import cors from 'cors'
 import express from 'express'
 import { clerkClient, clerkMiddleware, getAuth, requireAuth } from '@clerk/express'
 import {
-  addWorkflowAdminNote, createKycCase, ensureInvestorWorkflow, getApplicationForWorkflow, getInvestorApplication, getInvestorProfileSnapshot,
+  addWorkflowAdminNote, assignFundPosition, createKycCase, ensureInvestorWorkflow, getApplicationForWorkflow, getInvestorApplication, getInvestorProfileSnapshot,
   getAdminDashboard, getInvestorNav, getInvestorWorkflow, getWorkflowForApplication, listAdminApplications, listAdminWorkflows,
   pool, processProviderWebhook, requireDatabase, reviewInvestorApplication, saveAgreementEnvelope,
   reviewFundNav, submitFundNav, submitInvestorApplication, withApplicationLock,
@@ -16,6 +16,8 @@ import { assertSupportedProviders, integrationEnvironment, kycProvider, esignPro
 import { createPersonaContinuationLink, createPersonaInquiry, parsePersonaWebhook, verifyPersonaWebhook } from './integrations/persona.js'
 import { createDocusignEnvelope, parseDocusignWebhook, verifyDocusignWebhook } from './integrations/docusign.js'
 import { isAdminRole } from './integrations/security.js'
+import { parsePositiveDecimal } from './validation.js'
+import { databaseConstraintResponse } from './database-errors.js'
 
 const app = express()
 const port = Number(process.env.PORT ?? 3000)
@@ -101,6 +103,13 @@ const investorChoices = {
 
 function text(value, maxLength = 500) {
   return typeof value === 'string' && value.trim().length > 0 && value.trim().length <= maxLength ? value.trim() : null
+}
+
+function formatUsd(amount) {
+  const [whole, fraction = ''] = amount.split('.')
+  const cents = BigInt((fraction + '00').slice(0, 2)) + (fraction[2] >= '5' ? 1n : 0n)
+  const rounded = BigInt(whole) * 100n + cents
+  return `$${(rounded / 100n).toLocaleString('en-US')}.${(rounded % 100n).toString().padStart(2, '0')}`
 }
 
 function primaryEmail(clerkUser) {
@@ -469,15 +478,16 @@ app.post('/api/webhooks/docusign', requireDatabase, async (req, res) => {
 app.get('/api/investor/dashboard', requireClerkConfiguration, requireAuth(), loadClerkUser, requireRole('investor'), requireDatabase, async (req, res) => {
   const nav = await getInvestorNav(req.clerkUser.id)
   const acceptedInterests = await listAcceptedInvestorInterests(req.clerkUser.id)
-  const total = nav.positions.reduce((sum, position) => sum + Number(position.market_value ?? 0), 0)
+  const valuedFunds = nav.positions.filter((position) => position.market_value !== null).length
   const updates = nav.positions.map((position) => ({
     title: position.fund_name,
     detail: position.market_value == null ? 'Awaiting first approved NAV' : `NAV ${Number(position.nav_per_unit).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 4 })} · value ${new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(Number(position.market_value))}`,
     date: position.valuation_as_of ? new Date(position.valuation_as_of).toLocaleDateString('en-US') : 'No approved valuation',
   }))
   res.json({
-    portfolioValue: new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(total),
+    portfolioValue: nav.positions.length === 0 ? formatUsd('0') : valuedFunds === 0 ? null : formatUsd(nav.portfolioValue),
     activeFunds: nav.positions.length,
+    unpricedFunds: nav.positions.length - valuedFunds,
     updates,
     valuations: nav.history,
     acceptedInterests,
@@ -497,12 +507,15 @@ app.get('/api/admin/nav/valuations', requireClerkConfiguration, requireAuth(), l
 app.post('/api/admin/nav/valuations', requireClerkConfiguration, requireAuth(), loadClerkUser, requireRole('admin'), requireDatabase, async (req, res) => {
   const fundName = text(req.body?.fundName, 160)
   const source = text(req.body?.source, 160)
-  const navPerUnit = req.body?.navPerUnit
+  const navPerUnit = parsePositiveDecimal(req.body?.navPerUnit)
   const valuationAsOf = req.body?.valuationAsOf
-  if (!fundName || !source || typeof navPerUnit !== 'number' || !Number.isFinite(navPerUnit) || navPerUnit <= 0 || !valuationAsOf || !Number.isFinite(Date.parse(valuationAsOf)) || Date.parse(valuationAsOf) > Date.now()) {
-    return res.status(400).json({ message: 'Provide a fund, positive NAV per unit, valid past valuation time, and price source.' })
+  if (!fundName || !source || !navPerUnit || !valuationAsOf || !Number.isFinite(Date.parse(valuationAsOf)) || Date.parse(valuationAsOf) > Date.now()) {
+    return res.status(400).json({ message: 'Provide a fund, a positive NAV with at most 14 integer and 10 decimal places, a valid past valuation time, and a price source.' })
   }
-  const sourceData = req.body?.sourceData && typeof req.body.sourceData === 'object' && !Array.isArray(req.body.sourceData) ? req.body.sourceData : {}
+  const sourceData = req.body?.sourceData ?? {}
+  if (typeof sourceData !== 'object' || Array.isArray(sourceData)) {
+    return res.status(400).json({ message: 'Source data must be a JSON object.' })
+  }
   const valuation = await submitFundNav({ fundName, navPerUnit, valuationAsOf, source, sourceData, actor: req.clerkUser.id })
   return res.status(201).json({ valuation })
 })
@@ -520,20 +533,10 @@ app.patch('/api/admin/nav/valuations/:id/review', requireClerkConfiguration, req
 app.put('/api/admin/nav/positions', requireClerkConfiguration, requireAuth(), loadClerkUser, requireRole('admin'), requireDatabase, async (req, res) => {
   const clerkUserId = text(req.body?.clerkUserId, 160)
   const fundName = text(req.body?.fundName, 160)
-  const units = req.body?.units
-  if (!clerkUserId || !fundName || typeof units !== 'number' || !Number.isFinite(units) || units <= 0) return res.status(400).json({ message: 'Provide the investor Clerk user ID, fund name, and positive unit balance.' })
-  const client = await pool.connect()
-  try {
-    await client.query('BEGIN')
-    const saved = await client.query(
-      `INSERT INTO fund_positions (clerk_user_id,fund_name,units) VALUES ($1,$2,$3)
-       ON CONFLICT (clerk_user_id,fund_name) DO UPDATE SET units=EXCLUDED.units RETURNING id, units`, [clerkUserId, fundName, units],
-    )
-    const position = saved.rows[0]
-    const previous = await client.query(`SELECT units FROM fund_position_audit WHERE position_id=$1 ORDER BY id DESC LIMIT 1`, [position.id])
-    await client.query(`INSERT INTO fund_position_audit (position_id,actor_clerk_user_id,previous_units,new_units) VALUES ($1,$2,$3,$4)`, [position.id, req.clerkUser.id, previous.rows[0]?.units ?? null, position.units])
-    await client.query('COMMIT')
-  } catch (error) { await client.query('ROLLBACK'); throw error } finally { client.release() }
+  const units = parsePositiveDecimal(req.body?.units)
+  if (!clerkUserId || !fundName || !units) return res.status(400).json({ message: 'Provide the investor Clerk user ID, fund name, and a positive unit balance with at most 14 integer and 10 decimal places.' })
+  const assigned = await assignFundPosition({ clerkUserId, fundName, units, actor: req.clerkUser.id })
+  if (!assigned) return res.status(409).json({ message: 'Fund units can only be assigned to an approved investor.' })
   return res.json({ assigned: true })
 })
 
@@ -557,6 +560,11 @@ app.get('/api/admin/dashboard', requireClerkConfiguration, requireAuth(), loadCl
 })
 
 app.use((err, _req, res, _next) => {
+  const constraintResponse = databaseConstraintResponse(err)
+  if (constraintResponse) {
+    console.error(`Database constraint rejected a request (${err.code}, ${err.constraint ?? 'unknown constraint'}).`)
+    return res.status(constraintResponse.status).json({ message: constraintResponse.message })
+  }
   console.error(err)
   const status = Number.isInteger(err?.status) ? err.status : 500
   res.status(status).json({ message: status === 502 ? err.message : 'An unexpected server error occurred.' })
