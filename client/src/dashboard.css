@@ -174,3 +174,31 @@
 .nav-audit-panel{margin-top:15px}.nav-subline{display:block;margin-top:4px;color:#909b93;font-size:9px;line-height:1.5}.nav-status{display:inline-block;padding:4px 7px;border-radius:999px;background:#f4f5f4;color:#6e7d73;font-size:9px;font-weight:700;text-transform:capitalize}.nav-status.approved{background:#edf6ef;color:#54805e}.nav-status.pending{background:#fcf4e8;color:#a67a38}.nav-status.rejected{background:#fbefed;color:#a35d56}.activity-table details{min-width:110px;color:#627268;font-size:9px}.activity-table summary{cursor:pointer}.activity-table details ul{padding-left:15px;line-height:1.6}.activity-table details pre{max-width:210px;overflow:auto;padding:7px;border-radius:6px;background:#f5f7f5;font-size:8px;white-space:pre-wrap}
 .nav-admin-panel{margin-top:15px}.nav-admin-help{margin:0 0 12px;color:#7f8b83;font-size:10px;line-height:1.6}.nav-entry-form{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.nav-entry-form label{display:flex;flex-direction:column;gap:5px;color:#65746a;font-size:9px;font-weight:650}.nav-entry-form input,.nav-entry-form textarea{width:100%;padding:9px;border:1px solid #dfe7e1;border-radius:7px;background:#fff;color:#35453b;font:inherit;font-size:10px}.nav-entry-form textarea{resize:vertical}.nav-source-data{grid-column:1/-1}.nav-submit{justify-self:start}.nav-admin-message{padding:9px;border-radius:7px;background:#f2f6f3;color:#526b59;font-size:10px}.nav-pending-heading{display:flex;align-items:center;gap:9px;margin:20px 0 7px}.nav-pending-heading h3{margin:0;color:#35453b;font-size:12px}.nav-pending-item{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 0;border-top:1px solid #edf0ed}.nav-pending-item strong,.nav-pending-item small{display:block;color:#35453b;font-size:10px}.nav-pending-item small{margin-top:5px;color:#8a968e;font-size:9px}.nav-review-actions{display:flex;gap:7px}.nav-review-actions .action-button{min-height:30px;font-size:9px}@media(max-width:650px){.nav-entry-form{grid-template-columns:1fr}.nav-source-data{grid-column:auto}.nav-pending-item{align-items:flex-start;flex-direction:column}.nav-review-actions{width:100%}}
 .nav-chart-panel{margin-top:15px}.nav-fund-select{display:flex;align-items:center;gap:8px;color:#748078;font-size:10px}.nav-fund-select select{max-width:220px;padding:7px;border:1px solid #dfe7e1;border-radius:7px;background:#fff;color:#35453b;font:inherit}.nav-chart-wrap{width:100%;overflow:hidden}.nav-chart{display:block;width:100%;height:auto;min-height:150px;overflow:visible}.nav-chart-grid{stroke:#e8eee9;stroke-width:1}.nav-chart-line{fill:none;stroke:#3d8b63;stroke-width:3;stroke-linecap:round;stroke-linejoin:round}.nav-chart-dot{fill:#fff;stroke:#3d8b63;stroke-width:3}.nav-chart-label{fill:#829087;font-size:10px}.nav-chart-caption{margin:0 0 12px;color:#829087;font-size:10px}
+
+/* Global Impact Fund palette and accessible interactive states */
+:root {
+  --fund-navy: #173d48;
+  --fund-teal: #176b70;
+  --fund-gold: #c49335;
+  --fund-paper: #f8f7f2;
+  --fund-line: #e3e5dc;
+}
+body { background: var(--fund-paper); color: #263d43; }
+.dashboard-layout { color: #263d43; }
+.dashboard-sidebar { border-color: var(--fund-line); background: #fff; }
+.sidebar-link.is-active { background: #e8f2f1; color: var(--fund-navy); box-shadow: inset 3px 0 var(--fund-teal); }
+.role-avatar,.metric-icon-blue,.insight-icon { background: #e8f2f1; color: var(--fund-teal); }
+.sidebar-security { border-color: #d3e6e3; background: #f0f7f5; color: var(--fund-teal); }
+.sidebar-security strong,.dashboard-title-block h1,.metric-value,.panel-heading h2,.insight-card h2 { color: var(--fund-navy); }
+.dashboard-eyebrow,.sidebar-label { color: var(--fund-teal); }
+.role-chip { border-color: #d5e5e2; background: #edf5f3; color: var(--fund-teal); }
+.action-button { border-color: #d5e1de; color: var(--fund-navy); }
+.action-button:hover { border-color: var(--fund-teal); background: #f0f7f5; }
+.activity-panel,.insight-card,.metric-card,.state-card { border-color: var(--fund-line); }
+.metric-icon-amber,.metric-trend.down { background: #fbf3e3; color: #8e671e; }
+.bg-slate-900 { background-color: var(--fund-navy); }
+.bg-emerald-700,.bg-emerald-800 { background-color: var(--fund-teal); }
+.bg-amber-100 { background-color: #fbf1d9; }
+.text-emerald-800 { color: #176b70; }
+.border-slate-200 { border-color: var(--fund-line); }
+:focus-visible { outline: 3px solid var(--fund-gold); outline-offset: 2px; }

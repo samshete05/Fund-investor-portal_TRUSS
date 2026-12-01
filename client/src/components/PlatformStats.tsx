@@ -1,10 +1,11 @@
-import { FiBriefcase, FiTrendingUp, FiUsers } from 'react-icons/fi'
+import { FiBriefcase, FiCheckCircle, FiUsers } from 'react-icons/fi'
 import { useEffect, useState } from 'react'
 
 const apiUrl = import.meta.env.VITE_API_URL ?? 'http://localhost:3000'
+type PublicStats = { approved_investors: number; active_master_funds: number; approved_nav_snapshots: number }
 
 export default function PlatformStats() {
-  const [stats, setStats] = useState({ approved_investors: 0, approved_companies: 0, published_offerings: 0, active_funds: 0 })
+  const [stats, setStats] = useState<PublicStats>({ approved_investors: 0, active_master_funds: 0, approved_nav_snapshots: 0 })
   const [available, setAvailable] = useState(true)
 
   useEffect(() => {
@@ -20,9 +21,9 @@ export default function PlatformStats() {
   }, [])
 
   const liveStats = [
-    { label: 'Approved investors', value: stats.approved_investors, note: 'Database records', icon: FiUsers },
-    { label: 'Approved companies', value: stats.approved_companies, note: 'Visible after review', icon: FiBriefcase },
-    { label: 'Published offerings', value: stats.published_offerings, note: 'Available to approved investors', icon: FiTrendingUp },
+    { label: 'Approved investor profiles', value: stats.approved_investors, note: 'Database records', icon: FiUsers },
+    { label: 'Active master funds', value: stats.active_master_funds, note: 'Manager-controlled fund records', icon: FiBriefcase },
+    { label: 'Approved NAV snapshots', value: stats.approved_nav_snapshots, note: 'Reviewed reporting records', icon: FiCheckCircle },
   ]
 
   return <section className="mt-10 rounded-[14px] border border-[#e4ebe5] bg-gradient-to-r from-[#f9fbf9] to-[#f2f7f3] p-5 md:mt-12 md:p-6" id="platform-metrics" aria-labelledby="stats-title">

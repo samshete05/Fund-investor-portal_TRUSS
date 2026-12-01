@@ -1,5 +1,31 @@
 import { createHmac, timingSafeEqual } from 'node:crypto'
 
+export const STAFF_ROLES = Object.freeze([
+  'fund_manager',
+  'fund_operations',
+  'compliance_reviewer',
+  'approver',
+  'auditor_readonly',
+])
+
+const portalRoles = new Set([
+  'investor_applicant',
+  'investor',
+  ...STAFF_ROLES,
+  'platform_admin',
+])
+
+const rolePermissions = Object.freeze({
+  investor_applicant: ['application:manage_own', 'provider:view_own'],
+  investor: ['application:manage_own', 'provider:view_own', 'fund:view_own'],
+  fund_manager: ['fund:manage', 'valuation:prepare', 'nav:prepare'],
+  fund_operations: ['fund:read_operations', 'subscription:manage', 'capital:record', 'units:record', 'distribution:prepare', 'report:prepare', 'token:demo'],
+  compliance_reviewer: ['compliance:view_assigned', 'compliance:review_assigned'],
+  approver: ['application:review', 'source:approve', 'nav:approve', 'report:approve', 'subscription:approve', 'distribution:approve', 'approval:view'],
+  auditor_readonly: ['audit:read'],
+  platform_admin: ['staff:manage', 'compliance:assign'],
+})
+
 function equalSignature(expected, provided, encoding = 'hex') {
   try {
     const a = Buffer.from(expected, encoding)
@@ -57,7 +83,31 @@ export function agreementTransitionAllowed(current, next) {
 }
 
 export function isAdminRole(role) {
-  return role === 'admin'
+  return role === 'platform_admin'
+}
+
+export function hasRequiredRole(actualRole, ...requiredRoles) {
+  return requiredRoles.includes(actualRole)
+}
+
+export function canDecideCompanyRequests(role) {
+  return role === 'company_reviewer'
+}
+
+export function resolvePortalRole(privateRole) {
+  return portalRoles.has(privateRole) ? privateRole : null
+}
+
+export function hasPermission(role, permission) {
+  return rolePermissions[role]?.includes(permission) ?? false
+}
+
+export function isStaffRole(role) {
+  return STAFF_ROLES.includes(role)
+}
+
+export function isPlatformAdmin(role) {
+  return role === 'platform_admin'
 }
 
 export async function claimEventOnce(claim) {

@@ -1,5 +1,7 @@
 node_modules/
 dist/
+server/artifacts/
+server/cache/
 .env
 .env.*
 !.env.example

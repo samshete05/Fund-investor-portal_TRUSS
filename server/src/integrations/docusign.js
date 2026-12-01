@@ -12,8 +12,8 @@ function docusignConfig() {
   const templateId = process.env.DOCUSIGN_TEMPLATE_ID
   const templateRole = process.env.DOCUSIGN_TEMPLATE_ROLE_NAME
   const agreementVersion = process.env.DOCUSIGN_AGREEMENT_VERSION
-  if (!integrationKey || !userId || !privateKey || !templateId || !templateRole || !agreementVersion) {
-    throw new Error('DocuSign is not configured. Set JWT credentials, the approved template ID and role name, and its agreement version.')
+  if (!integrationKey || !userId || !privateKey) {
+    throw new Error('DocuSign is not configured. Set JWT credentials and provide an approved workflow template.')
   }
   const expectedAuthHost = integrationMode === 'sandbox' ? 'account-d.docusign.com' : 'account.docusign.com'
   if (new URL(oauthBase).hostname !== expectedAuthHost) throw new Error(`DocuSign OAuth host must be ${expectedAuthHost} for ${integrationMode} mode.`)
@@ -38,6 +38,7 @@ async function getAccessToken() {
   const response = await fetch(`${oauthBase}/oauth/token`, {
     method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({ grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer', assertion }),
+    signal: AbortSignal.timeout(10_000),
   })
   const body = await response.json().catch(() => ({}))
   if (!response.ok || !body.access_token) throw new Error(`DocuSign authentication failed (${response.status}). Check JWT consent and credentials.`)
@@ -49,7 +50,10 @@ async function getAccessToken() {
 async function accountContext() {
   const { oauthBase } = docusignConfig()
   const token = await getAccessToken()
-  const response = await fetch(`${oauthBase}/oauth/userinfo`, { headers: { Authorization: `Bearer ${token}` } })
+  const response = await fetch(`${oauthBase}/oauth/userinfo`, {
+    headers: { Authorization: `Bearer ${token}` },
+    signal: AbortSignal.timeout(10_000),
+  })
   const body = await response.json().catch(() => ({}))
   if (!response.ok) throw new Error(`DocuSign account lookup failed (${response.status}).`)
   const account = body.accounts?.find((candidate) => candidate.is_default) ?? body.accounts?.[0]
@@ -61,8 +65,14 @@ async function accountContext() {
   return { token, accountId: account.account_id, apiBase: apiUrl.origin }
 }
 
-export async function createDocusignEnvelope({ applicationId, email, name }) {
-  const { templateId, templateRole, agreementVersion } = docusignConfig()
+export async function createDocusignEnvelope({ applicationId, email, name, templateId: workflowTemplateId, templateRole: workflowTemplateRole, agreementVersion: workflowAgreementVersion }) {
+  const configured = docusignConfig()
+  const templateId = workflowTemplateId ?? configured.templateId
+  const templateRole = workflowTemplateRole ?? configured.templateRole
+  const agreementVersion = workflowAgreementVersion ?? configured.agreementVersion
+  if (!templateId || !templateRole || !agreementVersion) {
+    throw new Error('DocuSign requires an approved workflow template, role name, and agreement version.')
+  }
   const { token, accountId, apiBase } = await accountContext()
   const response = await fetch(`${apiBase}/restapi/v2.1/accounts/${encodeURIComponent(accountId)}/envelopes`, {
     method: 'POST',
@@ -73,6 +83,7 @@ export async function createDocusignEnvelope({ applicationId, email, name }) {
       transactionId: `fundly-subscription-${applicationId}-${agreementVersion}`,
       templateRoles: [{ email, name, roleName: templateRole, recipientId: '1' }],
     }),
+    signal: AbortSignal.timeout(10_000),
   })
   const body = await response.json().catch(() => ({}))
   if (!response.ok || !body.envelopeId) throw new Error(`DocuSign could not send the approved template (${response.status}).`)

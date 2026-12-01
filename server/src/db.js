@@ -14,41 +14,207 @@ function database() {
   return pool
 }
 
-export async function submitInvestorApplication(payload) {
-  const result = await database().query('SELECT * FROM portal.submit_investor_application($1::jsonb)', [JSON.stringify(payload)])
-  await database().query(
-    `UPDATE investor_applications
-     SET institution_name=$2, institution_people_count=$3, representative_title=$4, representative_phone=$5
-     WHERE id=$1`,
-    [result.rows[0].id, payload.institutionName ?? null, payload.institutionPeopleCount ?? null, payload.representativeTitle ?? null, payload.representativePhone ?? null],
-  )
-  return result.rows[0]
+export async function ensureInvestorApplicationDraft({ clerkUserId, firstName, lastName, email }) {
+  const client = await database().connect()
+  try {
+    await client.query('BEGIN')
+    await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [clerkUserId])
+    let result = await client.query(
+      `INSERT INTO investor_applications (clerk_user_id, first_name, last_name, email, status)
+       VALUES ($1, $2, $3, $4, 'draft')
+       ON CONFLICT (clerk_user_id) DO NOTHING
+       RETURNING id, status`,
+      [clerkUserId, firstName, lastName, email],
+    )
+    const created = result.rows[0]
+    if (created) {
+      await client.query(
+        `INSERT INTO investor_application_status_events
+           (application_id, actor_clerk_user_id, previous_status, new_status, note)
+         VALUES ($1, $2, NULL, 'draft', 'Account registration created an application draft.')`,
+        [created.id, clerkUserId],
+      )
+    }
+    result = await client.query(
+      `SELECT id, status FROM investor_applications
+       WHERE clerk_user_id=$1 AND is_demo=FALSE`,
+      [clerkUserId],
+    )
+    if (!result.rows[0]) throw new Error('Unable to create the investor application draft.')
+    await client.query('COMMIT')
+    return result.rows[0]
+  } catch (error) {
+    await client.query('ROLLBACK')
+    throw error
+  } finally {
+    client.release()
+  }
 }
 
-export async function ensureInvestorWorkflow(applicationId, clerkUserId) {
-  await database().query(
+export async function saveInvestorApplicationDraft({
+  clerkUserId,
+  firstName,
+  lastName,
+  email,
+  investorKind,
+  workflow,
+  answers,
+  fieldSnapshot,
+  acknowledgedDocuments,
+}) {
+  const client = await database().connect()
+  try {
+    await client.query('BEGIN')
+    await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [clerkUserId])
+    const currentResult = await client.query(
+      `SELECT id, status, acknowledged_documents
+       FROM investor_applications
+       WHERE clerk_user_id=$1 AND is_demo=FALSE
+       FOR UPDATE`,
+      [clerkUserId],
+    )
+    const current = currentResult.rows[0]
+    if (!current) throw new Error('The investor application draft is not available.')
+    if (!['draft', 'more_information_required', 'rejected'].includes(current.status)) {
+      await client.query('ROLLBACK')
+      return { outcome: 'not_editable' }
+    }
+
+    const previousAcknowledgements = Array.isArray(current.acknowledged_documents)
+      ? current.acknowledged_documents
+      : []
+    const savedAcknowledgements = acknowledgedDocuments.map(({ id, version }) => {
+      const previous = previousAcknowledgements.find((item) => item.id === id && item.version === version)
+      return {
+        id,
+        version,
+        acknowledgedAt: previous?.acknowledgedAt ?? new Date().toISOString(),
+      }
+    })
+    const nextStatus = current.status === 'rejected' ? 'draft' : current.status
+    await client.query(
+      `UPDATE investor_applications
+       SET first_name=$2, last_name=$3, email=$4, investor_kind=$5,
+           workflow_key=$6, workflow_version=$7, workflow_jurisdiction=$8,
+           workflow_fund_id=$9, application_answers=$10::jsonb,
+           application_field_snapshot=$11::jsonb, acknowledged_documents=$12::jsonb,
+           status=$13, submitted_at=CASE WHEN $13='draft' THEN NULL ELSE submitted_at END,
+           admin_note=CASE WHEN $14='rejected' THEN NULL ELSE admin_note END,
+           reviewed_by_clerk_user_id=CASE WHEN $14='rejected' THEN NULL ELSE reviewed_by_clerk_user_id END,
+           reviewed_at=CASE WHEN $14='rejected' THEN NULL ELSE reviewed_at END,
+           updated_at=NOW()
+       WHERE id=$1`,
+      [
+        current.id,
+        firstName,
+        lastName,
+        email,
+        investorKind,
+        workflow?.key ?? null,
+        workflow?.version ?? null,
+        workflow?.jurisdictionCode ?? null,
+        workflow?.masterFundId ?? null,
+        JSON.stringify(answers),
+        JSON.stringify(fieldSnapshot),
+        JSON.stringify(savedAcknowledgements),
+        nextStatus,
+        current.status,
+      ],
+    )
+    if (nextStatus !== current.status) {
+      await client.query(
+        `INSERT INTO investor_application_status_events
+           (application_id, actor_clerk_user_id, previous_status, new_status, note)
+         VALUES ($1, $2, $3, $4, 'Applicant resumed an application after a prior decision.')`,
+        [current.id, clerkUserId, current.status, nextStatus],
+      )
+    }
+    await client.query('COMMIT')
+    return { outcome: 'saved' }
+  } catch (error) {
+    await client.query('ROLLBACK')
+    throw error
+  } finally {
+    client.release()
+  }
+}
+
+export async function submitInvestorApplication(payload) {
+  const client = await database().connect()
+  try {
+    await client.query('BEGIN')
+    const result = await client.query('SELECT * FROM portal.submit_investor_application($1::jsonb)', [JSON.stringify(payload)])
+    const application = result.rows[0]
+    if (!application) throw new Error('Investor application was not saved.')
+    await insertInvestorWorkflow(client, application.id, payload.clerkUserId)
+    await client.query('COMMIT')
+    return application
+  } catch (error) {
+    await client.query('ROLLBACK')
+    throw error
+  } finally {
+    client.release()
+  }
+}
+
+async function insertInvestorWorkflow(executor, applicationId, clerkUserId) {
+  await executor.query(
     `INSERT INTO investor_provider_workflows (application_id, clerk_user_id, kyc_provider, esign_provider, kyc_environment, esign_environment)
      VALUES ($1,$2,$3,$4,$5,$5) ON CONFLICT (application_id) DO NOTHING`,
     [applicationId, clerkUserId, kycProvider, esignProvider, integrationMode],
   )
 }
 
+export async function ensureInvestorWorkflow(applicationId, clerkUserId) {
+  await insertInvestorWorkflow(database(), applicationId, clerkUserId)
+}
+
 export async function getInvestorApplication(clerkUserId) {
-  const result = await database().query('SELECT * FROM portal.get_investor_application($1)', [clerkUserId])
+  const result = await database().query(
+    `SELECT id, clerk_user_id, first_name, last_name, email, status, admin_note,
+       applicant_response, investor_kind, workflow_key, workflow_version,
+       workflow_jurisdiction, workflow_fund_id, application_answers,
+       application_field_snapshot, acknowledged_documents,
+       reviewed_at, submitted_at, created_at, updated_at
+     FROM investor_applications WHERE clerk_user_id=$1 AND is_demo=FALSE`,
+    [clerkUserId],
+  )
   return result.rows[0] ?? null
+}
+
+export async function submitInvestorDraft(clerkUserId) {
+  const result = await database().query('SELECT portal.submit_investor_draft($1) AS result', [clerkUserId])
+  return result.rows[0].result
+}
+
+export async function respondToInvestorApplication(clerkUserId, response) {
+  const result = await database().query('SELECT portal.respond_to_investor_application($1, $2) AS result', [clerkUserId, response])
+  return result.rows[0].result
 }
 
 export async function getInvestorProfileSnapshot(clerkUserId) {
   const result = await database().query(
     `SELECT first_name,last_name,email,phone,country_of_residence,investor_type,institution_name,representative_title
-     FROM investor_applications WHERE clerk_user_id=$1 AND status='approved'`,
+     FROM investor_applications WHERE clerk_user_id=$1 AND status='approved' AND is_demo=FALSE`,
     [clerkUserId],
   )
   return result.rows[0] ?? null
 }
 
 export async function listAdminApplications() {
-  const result = await database().query('SELECT * FROM portal.list_admin_applications()')
+  const result = await database().query(
+    `SELECT id, clerk_user_id, first_name, last_name, email, phone, country_of_residence,
+      postal_code, referral_source, linkedin_url, investor_type, institution_name,
+      representative_title, investment_vehicle, accredited_status,
+      qualified_purchaser_status, investment_horizon, risk_comfort,
+      investment_experience, liquid_worth_range, investor_kind, workflow_key,
+      workflow_version, workflow_jurisdiction, workflow_fund_id,
+      application_answers, application_field_snapshot, acknowledged_documents, status, admin_note,
+      applicant_response, created_at, reviewed_at, is_demo
+     FROM investor_applications
+     WHERE is_demo=FALSE
+     ORDER BY created_at DESC`,
+  )
   return result.rows
 }
 
@@ -57,7 +223,7 @@ export async function getAdminDashboard() {
     database().query(
       `SELECT
         (SELECT COUNT(*)::int FROM investor_applications) AS total_investors,
-        (SELECT COUNT(*)::int FROM investor_applications WHERE status='pending') AS pending_investors,
+        (SELECT COUNT(*)::int FROM investor_applications WHERE status IN ('submitted','under_review')) AS pending_investors,
         (SELECT COUNT(*)::int FROM investor_applications WHERE status='approved') AS approved_investors,
         (SELECT COUNT(*)::int FROM investor_applications WHERE status='rejected') AS rejected_investors,
         (SELECT COUNT(*)::int FROM companies) AS total_companies,
@@ -67,12 +233,13 @@ export async function getAdminDashboard() {
         (SELECT COUNT(*)::int FROM offerings WHERE status='published') AS published_offerings,
         (SELECT COUNT(*)::int FROM expressions_of_interest WHERE status NOT IN ('not_interested','withdrawn')) AS active_interest_requests,
         (SELECT COUNT(DISTINCT fund_name)::int FROM fund_positions) AS active_funds,
-        (SELECT COUNT(*)::int FROM investor_applications WHERE status='pending') +
+        (SELECT COUNT(*)::int FROM investor_applications WHERE status IN ('submitted','under_review')) +
         (SELECT COUNT(*)::int FROM companies WHERE status='pending_review') +
         (SELECT COUNT(*)::int FROM offerings WHERE status='pending_review') AS pending_reviews`,
     ),
     database().query(
-      `SELECT first_name,last_name,status,created_at FROM investor_applications ORDER BY created_at DESC LIMIT 4`,
+      `SELECT first_name,last_name,status,created_at,submitted_at
+       FROM investor_applications ORDER BY COALESCE(submitted_at,created_at) DESC LIMIT 4`,
     ),
   ])
   return {
@@ -80,7 +247,7 @@ export async function getAdminDashboard() {
     recent_activity: applications.rows.map((application) => ({
       title: `${application.first_name} ${application.last_name}`,
       detail: `Investor application · ${application.status}`,
-      date: new Date(application.created_at).toLocaleDateString('en-US'),
+      date: new Date(application.submitted_at ?? application.created_at).toLocaleDateString('en-US'),
     })),
   }
 }
@@ -88,10 +255,9 @@ export async function getAdminDashboard() {
 export async function getPublicStats() {
   const result = await database().query(
     `SELECT
-      (SELECT COUNT(*)::int FROM investor_applications WHERE status='approved') AS approved_investors,
-      (SELECT COUNT(*)::int FROM companies WHERE status='approved') AS approved_companies,
-      (SELECT COUNT(*)::int FROM offerings WHERE status='published') AS published_offerings,
-      (SELECT COUNT(DISTINCT fund_name)::int FROM fund_positions) AS active_funds`,
+      (SELECT COUNT(*)::int FROM investor_applications WHERE status='approved' AND is_demo=FALSE) AS approved_investors,
+      (SELECT COUNT(*)::int FROM funds WHERE fund_type='master' AND status='active' AND is_demo=FALSE) AS active_master_funds,
+      (SELECT COUNT(*)::int FROM fund_nav_snapshots WHERE status='approved' AND is_demo=FALSE) AS approved_nav_snapshots`,
   )
   return result.rows[0]
 }
@@ -229,7 +395,10 @@ export async function withApplicationLock(applicationId, operation) {
 }
 
 export async function getApplicationForWorkflow(client, clerkUserId) {
-  const result = await client.query('SELECT id, status, first_name, last_name, email FROM investor_applications WHERE clerk_user_id=$1', [clerkUserId])
+  const result = await client.query(
+    'SELECT id, status, first_name, last_name, email FROM investor_applications WHERE clerk_user_id=$1 AND is_demo=FALSE',
+    [clerkUserId],
+  )
   return result.rows[0] ?? null
 }
 
@@ -295,17 +464,18 @@ export async function createSellerOnboarding({ clerkUserId, contactEmail, legalN
   } finally { client.release() }
 }
 
-export async function listMemberCompanies(clerkUserId) {
-  const result = await database().query(
+export async function listMemberCompanies(clerkUserId, executor = database()) {
+  const result = await executor.query(
     `SELECT c.*, cm.role AS membership_role
      FROM companies c JOIN company_memberships cm ON cm.company_id=c.id
-     WHERE cm.clerk_user_id=$1 ORDER BY c.created_at DESC`, [clerkUserId],
+     WHERE cm.clerk_user_id=$1 AND cm.role='representative'
+     ORDER BY c.created_at DESC`, [clerkUserId],
   )
   return result.rows
 }
 
-export async function listMemberOfferings(clerkUserId) {
-  const result = await database().query(
+export async function listMemberOfferings(clerkUserId, executor = database()) {
+  const result = await executor.query(
     `SELECT o.*, c.legal_name
      FROM offerings o JOIN companies c ON c.id=o.company_id
      JOIN company_memberships cm ON cm.company_id=c.id
@@ -425,8 +595,8 @@ export async function listAcceptedInvestorInterests(clerkUserId) {
   return result.rows
 }
 
-export async function listCompanyInterests(clerkUserId) {
-  const result = await database().query(
+export async function listCompanyInterests(clerkUserId, executor = database()) {
+  const result = await executor.query(
     `SELECT e.*,o.name AS offering_name,c.id AS company_id,c.legal_name,c.display_name,
        a.first_name,a.last_name,a.email,a.investor_type,a.institution_name,a.representative_title
      FROM expressions_of_interest e JOIN offerings o ON o.id=e.offering_id
@@ -561,15 +731,19 @@ export async function reviewOffering({ id, status, note, reviewer }) {
 }
 
 export async function getWorkflowForApplication(client, applicationId) {
-  const result = await client.query('SELECT * FROM investor_provider_workflows WHERE application_id=$1 FOR UPDATE', [applicationId])
+  const result = await client.query(
+    'SELECT * FROM investor_provider_workflows WHERE application_id=$1 AND is_demo=FALSE FOR UPDATE',
+    [applicationId],
+  )
   return result.rows[0] ?? null
 }
 
 export async function createKycCase(client, { applicationId, clerkUserId, provider, caseId, environment, nextAction }) {
   const result = await client.query(
     `UPDATE investor_provider_workflows SET kyc_provider=$3, kyc_case_id=$4, kyc_status='pending', kyc_next_action=$5,
+      kyc_review_status='not_reviewed', kyc_reviewed_by_clerk_user_id=NULL, kyc_reviewed_at=NULL, kyc_review_note=NULL,
       kyc_environment=$6, kyc_started_at=NOW(), kyc_updated_at=NOW(), kyc_provider_updated_at=NOW(), updated_at=NOW()
-     WHERE application_id=$1 AND clerk_user_id=$2 AND kyc_status='not_started' AND kyc_case_id IS NULL
+     WHERE application_id=$1 AND clerk_user_id=$2 AND is_demo=FALSE AND kyc_status='not_started' AND kyc_case_id IS NULL
      RETURNING *`,
     [applicationId, clerkUserId, provider, caseId, nextAction, environment],
   )
@@ -587,11 +761,11 @@ export async function saveAgreementEnvelope(client, { applicationId, provider, e
     `UPDATE investor_provider_workflows SET esign_provider=$2, esign_envelope_id=$3, esign_status='sent',
       agreement_version=$4, esign_next_action=$5, esign_sent_at=NOW(), esign_provider_updated_at=NOW(),
       esign_environment=$6, updated_at=NOW()
-     WHERE application_id=$1 AND kyc_status='approved' AND esign_status='not_sent'
+     WHERE application_id=$1 AND is_demo=FALSE AND kyc_status='approved' AND kyc_review_status='proceed' AND esign_status='not_sent'
      RETURNING *`,
     [applicationId, provider, envelopeId, agreementVersion, nextAction, environment],
   )
-  if (!result.rowCount) throw new Error('Agreement could not be started because verification is not approved or an agreement already exists.')
+  if (!result.rowCount) throw new Error('Agreement could not be started because provider evidence has not been reviewed or an agreement already exists.')
   await client.query(
     `INSERT INTO investor_workflow_audit (application_id, provider, event_type, old_status, new_status, next_action, agreement_version, environment)
      VALUES ($1,$2,'agreement_sent','not_sent','sent',$3,$4,$5)`,
@@ -600,20 +774,85 @@ export async function saveAgreementEnvelope(client, { applicationId, provider, e
   return result.rows[0]
 }
 
+export async function reviewKycEvidence({ applicationId, decision, reviewer, note }) {
+  const client = await database().connect()
+  try {
+    await client.query('BEGIN')
+    const current = await client.query(
+      `SELECT a.status AS application_status, w.kyc_status, w.kyc_case_id,
+        w.kyc_review_status, w.kyc_provider, w.kyc_environment, w.esign_status
+       FROM investor_applications a
+       JOIN investor_provider_workflows w ON w.application_id=a.id
+       WHERE a.id=$1 AND a.is_demo=FALSE AND w.is_demo=FALSE AND EXISTS (
+         SELECT 1 FROM investor_compliance_assignments ca
+         WHERE ca.application_id=a.id AND ca.reviewer_clerk_user_id=$2 AND ca.revoked_at IS NULL
+       )
+       FOR UPDATE OF a, w`,
+      [applicationId, reviewer],
+    )
+    if (!current.rowCount) {
+      await client.query('ROLLBACK')
+      return { outcome: 'not_assigned' }
+    }
+    const workflow = current.rows[0]
+    if (!['submitted', 'under_review', 'more_information_required', 'approved'].includes(workflow.application_status) || !workflow.kyc_case_id) {
+      await client.query('ROLLBACK')
+      return { outcome: 'case_not_ready' }
+    }
+    if (workflow.esign_status !== 'not_sent') {
+      await client.query('ROLLBACK')
+      return { outcome: 'agreement_started' }
+    }
+    if (decision === 'proceed' && workflow.kyc_status !== 'approved') {
+      await client.query('ROLLBACK')
+      return { outcome: 'provider_evidence_not_approved' }
+    }
+    if (workflow.kyc_review_status === decision) {
+      await client.query('ROLLBACK')
+      return { outcome: 'unchanged' }
+    }
+
+    await client.query(
+      `UPDATE investor_provider_workflows
+       SET kyc_review_status=$2, kyc_reviewed_by_clerk_user_id=$3, kyc_reviewed_at=NOW(),
+         kyc_review_note=$4, updated_at=NOW()
+       WHERE application_id=$1`,
+      [applicationId, decision, reviewer, note],
+    )
+    await client.query(
+      `INSERT INTO investor_workflow_audit
+        (application_id, provider, actor_clerk_user_id, event_type, old_status, new_status, admin_note, environment)
+       VALUES ($1,$2,$3,'kyc_evidence_review',$4,$5,$6,$7)`,
+      [applicationId, workflow.kyc_provider, reviewer, workflow.kyc_review_status, decision, note, workflow.kyc_environment],
+    )
+    await client.query('COMMIT')
+    return { outcome: 'reviewed', decision }
+  } catch (error) {
+    await client.query('ROLLBACK')
+    throw error
+  } finally {
+    client.release()
+  }
+}
+
 export async function getInvestorWorkflow(clerkUserId) {
-  const application = await database().query('SELECT id FROM investor_applications WHERE clerk_user_id=$1', [clerkUserId])
+  const application = await database().query(
+    'SELECT id FROM investor_applications WHERE clerk_user_id=$1 AND is_demo=FALSE',
+    [clerkUserId],
+  )
   if (!application.rowCount) return null
   await ensureInvestorWorkflow(application.rows[0].id, clerkUserId)
   const result = await database().query(
-    `SELECT a.id AS application_id, a.status AS application_status,
+    `SELECT a.id AS application_id, a.status AS application_status, a.is_demo,
       COALESCE(w.kyc_provider, $2) AS kyc_provider, COALESCE(w.kyc_status, 'not_started') AS kyc_status,
+      COALESCE(w.kyc_review_status, 'not_reviewed') AS kyc_review_status,
       w.kyc_case_id, w.kyc_next_action,
       COALESCE(w.esign_provider, $3) AS esign_provider, COALESCE(w.esign_status, 'not_sent') AS esign_status,
       w.esign_envelope_id, w.esign_next_action, w.agreement_version,
       w.kyc_environment, w.esign_environment,
       w.kyc_started_at, w.kyc_updated_at, w.kyc_decided_at, w.esign_sent_at, w.esign_viewed_at, w.esign_signed_at, w.esign_declined_at
      FROM investor_applications a LEFT JOIN investor_provider_workflows w ON w.application_id=a.id
-     WHERE a.clerk_user_id=$1`,
+     WHERE a.clerk_user_id=$1 AND a.is_demo=FALSE AND COALESCE(w.is_demo,FALSE)=FALSE`,
     [clerkUserId, process.env.KYC_PROVIDER ?? 'persona', process.env.ESIGN_PROVIDER ?? 'docusign'],
   )
   if (!result.rowCount) return null
@@ -625,28 +864,117 @@ export async function getInvestorWorkflow(clerkUserId) {
   return { ...result.rows[0], audit: audit.rows }
 }
 
-export async function listAdminWorkflows() {
+export async function listAssignedComplianceWorkflows(reviewerId) {
   const result = await database().query(
-    `SELECT a.id AS application_id, a.clerk_user_id, a.first_name, a.last_name, a.email, a.status AS application_status,
+    `SELECT a.id AS application_id, a.status AS application_status,
       COALESCE(w.kyc_provider, $1) AS kyc_provider, COALESCE(w.kyc_status, 'not_started') AS kyc_status,
+      COALESCE(w.kyc_review_status, 'not_reviewed') AS kyc_review_status,
+      w.kyc_reviewed_by_clerk_user_id, w.kyc_reviewed_at, w.kyc_review_note,
       w.kyc_case_id, w.kyc_next_action, COALESCE(w.esign_provider, $2) AS esign_provider,
       COALESCE(w.esign_status, 'not_sent') AS esign_status, w.esign_envelope_id, w.esign_next_action,
       w.agreement_version, w.kyc_environment, w.esign_environment,
       w.kyc_updated_at, w.esign_sent_at, w.esign_signed_at
      FROM investor_applications a LEFT JOIN investor_provider_workflows w ON w.application_id=a.id
+     JOIN investor_compliance_assignments ca ON ca.application_id=a.id
+       AND ca.reviewer_clerk_user_id=$3 AND ca.revoked_at IS NULL
+     WHERE a.is_demo=FALSE AND COALESCE(w.is_demo,FALSE)=FALSE
      ORDER BY a.created_at DESC`,
-    [process.env.KYC_PROVIDER ?? 'persona', process.env.ESIGN_PROVIDER ?? 'docusign'],
+    [process.env.KYC_PROVIDER ?? 'persona', process.env.ESIGN_PROVIDER ?? 'docusign', reviewerId],
   )
   return result.rows
 }
 
-export async function addWorkflowAdminNote(applicationId, clerkAdminId, note) {
+export async function addWorkflowAdminNote(applicationId, reviewerId, note) {
   const result = await database().query(
     `INSERT INTO investor_workflow_audit (application_id, actor_clerk_user_id, event_type, admin_note)
-     SELECT id, $2, 'admin_exception_note', $3 FROM investor_applications WHERE id=$1
-     RETURNING id, created_at`, [applicationId, clerkAdminId, note],
+     SELECT a.id, $2, 'compliance_exception_note', $3 FROM investor_applications a
+     WHERE a.id=$1 AND a.is_demo=FALSE AND EXISTS (
+       SELECT 1 FROM investor_compliance_assignments ca
+       WHERE ca.application_id=a.id AND ca.reviewer_clerk_user_id=$2 AND ca.revoked_at IS NULL
+     )
+     RETURNING id, created_at`, [applicationId, reviewerId, note],
   )
   return result.rows[0] ?? null
+}
+
+export async function listComplianceAssignmentCandidates() {
+  const result = await database().query(
+    `SELECT id AS application_id, status, is_demo, created_at
+     FROM investor_applications
+     WHERE is_demo=FALSE AND status IN ('submitted', 'approved', 'under_review', 'more_information_required')
+     ORDER BY created_at DESC`,
+  )
+  return result.rows
+}
+
+export async function listComplianceAssignments() {
+  const result = await database().query(
+    `SELECT ca.id, ca.application_id, a.status AS application_status, a.is_demo,
+      ca.reviewer_clerk_user_id, ca.assigned_by_clerk_user_id, ca.assigned_at,
+      ca.revoked_by_clerk_user_id, ca.revoked_at
+     FROM investor_compliance_assignments ca
+     JOIN investor_applications a ON a.id=ca.application_id
+     WHERE a.is_demo=FALSE
+     ORDER BY ca.assigned_at DESC, ca.id DESC`,
+  )
+  return result.rows
+}
+
+export async function assignComplianceReviewer({ applicationId, reviewerId, actorId }) {
+  const client = await database().connect()
+  try {
+    await client.query('BEGIN')
+    const application = await client.query(
+      `SELECT id FROM investor_applications
+       WHERE id=$1 AND is_demo=FALSE AND status IN ('submitted', 'approved', 'under_review', 'more_information_required')
+       FOR UPDATE`,
+      [applicationId],
+    )
+    if (!application.rowCount) {
+      await client.query('ROLLBACK')
+      return null
+    }
+    await client.query(
+      `UPDATE investor_compliance_assignments SET revoked_at=NOW(), revoked_by_clerk_user_id=$3
+       WHERE application_id=$1 AND revoked_at IS NULL AND reviewer_clerk_user_id<>$2`,
+      [applicationId, reviewerId, actorId],
+    )
+    const assignment = await client.query(
+      `INSERT INTO investor_compliance_assignments
+       (application_id, reviewer_clerk_user_id, assigned_by_clerk_user_id)
+       VALUES ($1,$2,$3)
+       ON CONFLICT (application_id, reviewer_clerk_user_id) WHERE revoked_at IS NULL
+       DO UPDATE SET assigned_at=NOW(), assigned_by_clerk_user_id=EXCLUDED.assigned_by_clerk_user_id
+       RETURNING id, application_id, reviewer_clerk_user_id, assigned_at`,
+      [applicationId, reviewerId, actorId],
+    )
+    await client.query('COMMIT')
+    return assignment.rows[0]
+  } catch (error) {
+    await client.query('ROLLBACK')
+    throw error
+  } finally {
+    client.release()
+  }
+}
+
+export async function beginPortalRoleChange({ actorId, targetId, previousRole, newRole }) {
+  const result = await database().query(
+    `INSERT INTO portal_role_audit
+       (actor_clerk_user_id, target_clerk_user_id, previous_role, new_role, status)
+     VALUES ($1,$2,$3,$4,'pending') RETURNING id`,
+    [actorId, targetId, previousRole, newRole],
+  )
+  return result.rows[0].id
+}
+
+export async function finishPortalRoleChange(id, status, failureCode = null) {
+  await database().query(
+    `UPDATE portal_role_audit SET status=$2, failure_code=$3,
+      completed_at=CASE WHEN $2='pending' THEN NULL ELSE NOW() END
+     WHERE id=$1`,
+    [id, status, failureCode],
+  )
 }
 
 export async function processProviderWebhook(provider, event, kind) {
@@ -664,8 +992,8 @@ export async function processProviderWebhook(provider, event, kind) {
     if (!claimed) { await client.query('COMMIT'); return { duplicate: true } }
 
     const query = kind === 'kyc'
-      ? `SELECT * FROM investor_provider_workflows WHERE kyc_provider=$1 AND kyc_case_id=$2 FOR UPDATE`
-      : `SELECT * FROM investor_provider_workflows WHERE esign_provider=$1 AND esign_envelope_id=$2 FOR UPDATE`
+      ? `SELECT * FROM investor_provider_workflows WHERE kyc_provider=$1 AND kyc_case_id=$2 AND is_demo=FALSE FOR UPDATE`
+      : `SELECT * FROM investor_provider_workflows WHERE esign_provider=$1 AND esign_envelope_id=$2 AND is_demo=FALSE FOR UPDATE`
     const workflowResult = await client.query(query, [provider, event.objectId])
     if (!workflowResult.rowCount) throw new Error(`No workflow is linked to provider object ${event.objectId}.`)
     const workflow = workflowResult.rows[0]
@@ -688,6 +1016,8 @@ export async function processProviderWebhook(provider, event, kind) {
     if (accepted && kind === 'kyc') {
       await client.query(
         `UPDATE investor_provider_workflows SET kyc_status=$2, kyc_next_action=$3, kyc_updated_at=NOW(),
+          kyc_review_status='not_reviewed', kyc_reviewed_by_clerk_user_id=NULL,
+          kyc_reviewed_at=NULL, kyc_review_note=NULL,
           kyc_provider_updated_at=$4, kyc_decided_at=CASE WHEN $2 IN ('approved','rejected') THEN $4 ELSE kyc_decided_at END,
           updated_at=NOW() WHERE id=$1`,
         [workflow.id, nextStatus, action, eventTime],
@@ -701,6 +1031,23 @@ export async function processProviderWebhook(provider, event, kind) {
           esign_provider_updated_at=$4, updated_at=NOW() WHERE id=$1`,
         [workflow.id, nextStatus, action, eventTime],
       )
+      if (nextStatus === 'signed' || nextStatus === 'declined') {
+        const commitmentStatus = nextStatus === 'signed' ? 'signed' : 'rejected'
+        const commitment = await client.query(
+          `UPDATE investor_commitments SET status=$2, signed_at=CASE WHEN $2='signed' THEN $3 ELSE signed_at END, updated_at=NOW()
+           WHERE agreement_envelope_id=$1 AND status='documents_sent'
+           RETURNING id`,
+          [workflow.esign_envelope_id, commitmentStatus, eventTime],
+        )
+        if (commitment.rowCount) {
+          await client.query(
+            `INSERT INTO fund_audit_events
+              (actor_clerk_user_id,entity_type,entity_id,event_type,source_reference,details)
+             VALUES ('provider:docusign','investor_commitment',$1,$2,$3,$4::jsonb)`,
+            [commitment.rows[0].id, `docusign_${nextStatus}`, event.id, JSON.stringify({ envelopeId: workflow.esign_envelope_id })],
+          )
+        }
+      }
     }
     await client.query(
       `INSERT INTO investor_workflow_audit (

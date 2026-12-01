@@ -3,19 +3,20 @@ import { verifyPersonaSignature } from './security.js'
 const apiBase = process.env.PERSONA_API_BASE_URL ?? 'https://api.withpersona.com/api/v1'
 const apiVersion = process.env.PERSONA_API_VERSION ?? '2026-09-29'
 
-function config() {
+function config(templateIdOverride) {
   const prefix = process.env.INTEGRATION_MODE === 'production' ? 'PERSONA_PRODUCTION' : 'PERSONA_SANDBOX'
   const apiKey = process.env[`${prefix}_API_KEY`]
-  const templateId = process.env.PERSONA_INQUIRY_TEMPLATE_ID
+  const templateId = templateIdOverride ?? process.env.PERSONA_INQUIRY_TEMPLATE_ID
   const environmentId = process.env[`${prefix}_ENVIRONMENT_ID`]
   if (!apiKey || !templateId || !environmentId) throw new Error('Persona is not configured. Set its API key, inquiry template ID, and environment ID.')
   return { apiKey, templateId, environmentId }
 }
 
-async function personaRequest(path, options = {}) {
-  const { apiKey, environmentId } = config()
+async function personaRequest(path, options = {}, templateIdOverride) {
+  const { apiKey, environmentId } = config(templateIdOverride)
   const response = await fetch(`${apiBase}${path}`, {
     ...options,
+    signal: AbortSignal.timeout(10_000),
     headers: {
       Authorization: `Bearer ${apiKey}`,
       'Content-Type': 'application/json',
@@ -31,8 +32,6 @@ async function personaRequest(path, options = {}) {
       || 'Persona rejected the request.'
     const error = new Error(`Persona request failed (${response.status}): ${detail}`)
     error.status = 502
-    error.providerStatus = response.status
-    error.providerDetail = detail
     throw error
   }
   const responseEnvironment = response.headers.get('persona-environment-id')
@@ -40,28 +39,21 @@ async function personaRequest(path, options = {}) {
   return body
 }
 
-export async function createPersonaInquiry(applicationId) {
-  const { templateId } = config()
-  const request = (idempotencyKey) => personaRequest('/inquiries', {
+export async function createPersonaInquiry(applicationId, templateIdOverride) {
+  const { templateId } = config(templateIdOverride)
+  const body = await personaRequest('/inquiries', {
     method: 'POST',
-    headers: { 'Idempotency-Key': idempotencyKey },
+    headers: { 'Idempotency-Key': `fundly-investor-${applicationId}` },
     body: JSON.stringify({ data: { attributes: { 'inquiry-template-id': templateId, 'reference-id': `application-${applicationId}` } } }),
-  })
-  let body
-  try {
-    body = await request(`fundly-investor-${applicationId}`)
-  } catch (error) {
-    if (error?.providerStatus !== 400 || error?.providerDetail !== 'Inquiry template is not deployed to this environment') throw error
-    body = await request(`fundly-investor-${applicationId}-${Date.now()}`)
-  }
+  }, templateIdOverride)
   const inquiryId = body.data?.id
   if (!inquiryId) throw new Error('Persona did not return an inquiry ID.')
   const actionUrl = body.meta?.['one-time-link'] ?? body.meta?.['one-time-link-short'] ?? null
   return { caseId: inquiryId, actionUrl }
 }
 
-export async function createPersonaContinuationLink(caseId) {
-  const body = await personaRequest(`/inquiries/${encodeURIComponent(caseId)}/generate-one-time-link`, { method: 'POST', body: JSON.stringify({}) })
+export async function createPersonaContinuationLink(caseId, templateIdOverride) {
+  const body = await personaRequest(`/inquiries/${encodeURIComponent(caseId)}/generate-one-time-link`, { method: 'POST', body: JSON.stringify({}) }, templateIdOverride)
   return body.meta?.['one-time-link'] ?? body.meta?.['one-time-link-short'] ?? null
 }
 
